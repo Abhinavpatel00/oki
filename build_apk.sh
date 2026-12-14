@@ -63,7 +63,7 @@ CFLAGS="-std=c17 -D_GNU_SOURCE $OPTFLAGS -fPIC -Wall -Wextra -Werror -fno-strict
 if [ "${VK_VALIDATION:-0}" = "1" ]; then
     CFLAGS="$CFLAGS -DENABLE_VALIDATION"
 fi
-INC="-Isrc -I$OUT -I$MUGFX/mobile -I$MUGFX/mobile/optional -I$(dirname "$GLUE") -I$MUGFX/desktop/external/vulkan/include -I$MUGFX/desktop/external -I$MUGFX/mu_lib -I$MUGFX/mui/include -I$MUGFX/mui/src -I$MUGFX/third_party/kb -Ithird_party/miniaudio -Ithird_party/libjuice/include"
+INC="-Isrc -I$OUT -I$MUGFX/mobile -I$MUGFX/mobile/optional -I$(dirname "$GLUE") -I$MUGFX/desktop/external/vulkan/include -I$MUGFX/desktop/external -I$MUGFX/mu_lib -I$MUGFX/mui/include -I$MUGFX/mui/src -I$MUGFX/third_party/kb -Ithird_party/miniaudio"
 LDFLAGS="-Wl,--no-undefined -Wl,--fatal-warnings"
 
 rm -rf "$OUT/lib" "$OUT/assets" build/obj_apk
@@ -80,8 +80,6 @@ for ABI in $ABIS; do
     mkdir -p "$OBJ" "$OUT/lib/$ABI"
 
     SRCS="src/main.c \
-             src/net_mqtt.c \
-             src/net_online.c \
              src/audio.c \
              src/audio_impl.c \
              $MUGFX/mobile/vk_mobile.c \
@@ -98,17 +96,6 @@ for ABI in $ABIS; do
         $CC $CFLAGS $INC -c -o "$OBJ/$(basename "$f" .c).o" "$f"
     done
     $CC -std=c11 -O2 -fPIC -I"$(dirname "$GLUE")" -c -o "$OBJ/glue.o" "$GLUE"
-
-    # libjuice (ICE agent): third-party, built with its own warnings policy.
-    LJFLAGS="-std=c11 -D_GNU_SOURCE -O2 -fPIC -DJUICE_STATIC=1 -DNO_SERVER=1 \
-             -Ithird_party/libjuice/include -Ithird_party/libjuice/include/juice \
-             -Ithird_party/libjuice/src"
-    for f in third_party/libjuice/src/*.c; do
-        case "$(basename "$f")" in
-            server.c) continue ;;   # standalone TURN server, not used
-        esac
-        $CC $LJFLAGS -c -o "$OBJ/lj_$(basename "$f" .c).o" "$f"
-    done
 
     $CC -shared $LDFLAGS -Wl,-z,max-page-size=$MAXPAGE -Wl,-z,common-page-size=$MAXPAGE \
         -o "$OUT/lib/$ABI/libbounceup.so" "$OBJ"/*.o \

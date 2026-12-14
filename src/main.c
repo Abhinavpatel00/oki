@@ -29,8 +29,6 @@
 #include "mu/mu_perf.h"
 #include "mu/mu_net.h"
 
-#include "net_online.h"
-
 #include "android_app.h"
 #include "pipeline_cache_file.h"
 #include "spirv.h"
@@ -1171,7 +1169,6 @@ typedef struct GameWorld {
     /* LAN race state (mu_net). Preserved across world_reset_seeded so the
        lobby connection survives run (re)starts; cleared by net_stop. */
     mu_net   net;
-    OnlineNet online;         /* internet race (ICE + MQTT rendezvous) */
     uint8_t  net_active;
     uint8_t  net_result;      /* 0 undecided, 1 win, 2 lose */
     uint8_t  net_winner_id;   /* peer id of race winner, 0xFF = undecided */
@@ -4230,54 +4227,27 @@ static uint32_t net_alive_remote_count(GameWorld *w)
     return n;
 }
 
-/* ---- transport switch: internet (ICE/MQTT) or legacy LAN (mu_net) ---- */
-static bool net_online_on(GameWorld *w) { return w->online.role != NO_ROLE_OFF; }
-static bool net_hosting(GameWorld *w)
-{
-    return net_online_on(w) ? w->online.role == NO_ROLE_HOST
-                            : w->net.role == MU_NET_ROLE_HOST;
-}
-static bool net_scanning(GameWorld *w)
-{
-    return net_online_on(w) ? w->online.role == NO_ROLE_SCAN
-                            : w->net.role == MU_NET_ROLE_SCAN;
-}
-static uint32_t net_peer_count(GameWorld *w)
-{
-    return net_online_on(w) ? no_peer_count(&w->online) : mu_net_peer_count(&w->net);
-}
-static uint32_t net_peer_at(GameWorld *w, uint32_t i)
-{
-    return net_online_on(w) ? no_peer_at(&w->online, i) : mu_net_peer_id_at(&w->net, i);
-}
+/* ---- LAN transport (mu_net): local multiplayer only ---- */
+static bool net_hosting(GameWorld *w) { return w->net.role == MU_NET_ROLE_HOST; }
+static bool net_scanning(GameWorld *w) { return w->net.role == MU_NET_ROLE_SCAN; }
+static uint32_t net_peer_count(GameWorld *w) { return mu_net_peer_count(&w->net); }
+static uint32_t net_peer_at(GameWorld *w, uint32_t i) { return mu_net_peer_id_at(&w->net, i); }
 static void net_send_udp_all(GameWorld *w, uint8_t type, const uint8_t *pl, uint32_t len)
 {
-    if (net_online_on(w)) {
-        (void)no_send_all(&w->online, type, pl, (uint16_t)len, false);
-        return;
-    }
     (void)mu_net_send_udp_all(&w->net, type, pl, len);
 }
 static void net_send_tcp_all(GameWorld *w, uint8_t type, const uint8_t *pl, uint32_t len)
 {
-    if (net_online_on(w)) {
-        (void)no_send_all(&w->online, type, pl, (uint16_t)len, true);
-        return;
-    }
     (void)mu_net_send_tcp_all(&w->net, type, pl, len);
 }
 static bool net_send_udp_to(GameWorld *w, uint32_t pid, uint8_t type,
                             const uint8_t *pl, uint32_t len)
 {
-    if (net_online_on(w))
-        return no_send(&w->online, (uint8_t)pid, type, pl, (uint16_t)len, false) != 0;
     return mu_net_send_udp(&w->net, pid, type, pl, len);
 }
 static bool net_send_tcp_to(GameWorld *w, uint32_t pid, uint8_t type,
                             const uint8_t *pl, uint32_t len)
 {
-    if (net_online_on(w))
-        return no_send(&w->online, (uint8_t)pid, type, pl, (uint16_t)len, true) != 0;
     return mu_net_send_tcp(&w->net, pid, type, pl, len);
 }
 
@@ -4392,7 +4362,6 @@ static void net_start_local_race(GameWorld *w, uint64_t seed, int32_t target_m, 
 static void net_stop(GameWorld *w)
 {
     mu_net_close(&w->net);
-    no_stop(&w->online);
     w->net_active = 0u;
     w->net_result = 0u;
     w->net_end_reason = 0u;
@@ -4475,7 +4444,7 @@ static void net_handle_packet(GameWorld *w, AudioSys *au, struct android_app *na
         case NET_PKT_SNAPSHOT: {
             RemotePlayer *r;
             uint32_t tick;
-            if (!net_online_on(w) && pkt.peer == w->net.local_id)
+            if (pkt.peer == w->net.local_id)
                 break;
             if (net_hosting(w))
                 net_relay(w, pkt.peer, NET_PKT_SNAPSHOT, pkt.payload, pkt.len, true);
@@ -4542,62 +4511,13 @@ static void net_handle_packet(GameWorld *w, AudioSys *au, struct android_app *na
 static void net_pump(GameWorld *w, AudioSys *au, struct android_app *native)
 {
     mu_net_packet pkt;
-    if (w->net.role == MU_NET_ROLE_OFF && !net_online_on(w))
+    if (w->net.role == MU_NET_ROLE_OFF)
         return;
     w->net_now_ms = mu_net_now_ms();
 
-    if (w->net.role != MU_NET_ROLE_OFF) {
-        mu_net_poll(&w->net, w->net_now_ms);
-        while (mu_net_pop(&w->net, &pkt))
-            net_handle_packet(w, au, native, &pkt);
-    }
-
-    if (net_online_on(w)) {
-        NoEvent ev;
-        no_pump(&w->online, w->net_now_ms);
-        while (no_pop(&w->online, &ev)) {
-            if (ev.kind == NO_EV_PACKET) {
-                memset(&pkt, 0, sizeof pkt);
-                pkt.type = ev.type;
-                pkt.peer = ev.peer;
-                pkt.len = (uint8_t)ev.len;
-                if (ev.len) memcpy(pkt.payload, ev.payload, ev.len);
-                net_handle_packet(w, au, native, &pkt);
-            } else if (ev.kind == NO_EV_JOINED) {
-                if (net_hosting(w)) {
-                    net_remote_get(w, ev.peer, true);
-                    snprintf(w->net_status, sizeof(w->net_status),
-                             "%u PLAYERS CONNECTED", (unsigned)(w->remote_count + 1u));
-                } else {
-                    uint8_t ready[2];
-                    ready[0] = w->save.char_eq;
-                    ready[1] = w->save.mochi_tint;
-                    net_remote_get(w, 0u, true);
-                    (void)net_send_tcp_to(w, 0u, NET_PKT_READY, ready, sizeof(ready));
-                    snprintf(w->net_status, sizeof(w->net_status),
-                             "CONNECTED - WAITING FOR HOST");
-                }
-            } else if (ev.kind == NO_EV_LEFT) {
-                net_remote_remove(w, ev.peer);
-                if (w->net_active && !w->net_result && w->mode == MODE_PLAYING &&
-                    net_alive_remote_count(w) == 0u) {
-                    net_finish_run(w, au, native, 1u, 3u, w->net.local_id);
-                } else if (w->mode == MODE_NET_LOBBY && net_hosting(w)) {
-                    snprintf(w->net_status, sizeof(w->net_status),
-                             "%u PLAYERS CONNECTED", (unsigned)(w->remote_count + 1u));
-                } else if (w->mode == MODE_NET_LOBBY) {
-                    snprintf(w->net_status, sizeof(w->net_status), "HOST LEFT");
-                }
-            } else if (ev.kind == NO_EV_FAILED) {
-                if (!net_hosting(w))
-                    snprintf(w->net_status, sizeof(w->net_status),
-                             "CONNECT FAILED - CHECK NETWORK");
-            } else if (ev.kind == NO_EV_ROOMS) {
-                snprintf(w->net_status, sizeof(w->net_status), "%u GAMES FOUND",
-                         (unsigned)no_room_count(&w->online));
-            }
-        }
-    }
+    mu_net_poll(&w->net, w->net_now_ms);
+    while (mu_net_pop(&w->net, &pkt))
+        net_handle_packet(w, au, native, &pkt);
 }
 
 static void step_world(GameWorld *w, AudioSys *au, struct android_app *native, float frame_dt) {
@@ -5750,7 +5670,7 @@ static void mui_do_action(MuiApp *ma, int action) {
     case ACT_LAN:
         if (w->mode == MODE_START && !w->tut_open && !w->shop_open) {
             w->mode = MODE_NET_LOBBY;
-            snprintf(w->net_status, sizeof(w->net_status), "HOST ONLINE OR FIND A GAME");
+            snprintf(w->net_status, sizeof(w->net_status), "HOST A GAME OR FIND ONE");
             audio_play(au, SND_CLICK, 1.0f);
         }
         break;
@@ -6711,7 +6631,7 @@ static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLa
                 if (pt_in_rect(tp->x, tp->y, ui->btn_net_start)) { w->pressed_btn = 104; continue; }
                 if (pt_in_rect(tp->x, tp->y, ui->btn_net_back))  { w->pressed_btn = 103; continue; }
                 if (net_scanning(w)) {
-                    uint32_t hc = no_room_count(&w->online);
+                    uint32_t hc = mu_net_host_count(&w->net);
                     if (hc > 4u) hc = 4u;
                     for (uint32_t hr = 0; hr < hc; ++hr) {
                         if (pt_in_rect(tp->x, tp->y, ui->host_rows[hr])) { w->pressed_btn = 110 + (int32_t)hr; break; }
@@ -6756,39 +6676,36 @@ static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLa
                 continue;
             } else if (pb == 101 && w->mode == MODE_NET_LOBBY && pt_in_rect(tp->x, tp->y, ui->btn_net_host)) {
                 uint32_t room = (uint32_t)((mu_time_now() >> 10) % 90000u) + 10000u;
-                if (no_host_start(&w->online, room, mu_net_now_ms())) {
+                if (mu_net_host_start(&w->net, room, MU_NET_DEFAULT_TCP_PORT,
+                                      MU_NET_DEFAULT_UDP_PORT, MU_NET_DEFAULT_DISC_PORT)) {
                     w->remote_count = 0;
-                    w->net.role = MU_NET_ROLE_OFF;
-                    w->net.room_code = room;
-                    w->net.local_id = 0u;
                     snprintf(w->net_status, sizeof(w->net_status), "ROOM %05u - WAITING FOR PLAYERS",
                              (unsigned)room);
                     audio_play(au, SND_CLICK, 1.0f);
                 } else {
-                    snprintf(w->net_status, sizeof(w->net_status), "HOST FAILED - CHECK NETWORK");
+                    snprintf(w->net_status, sizeof(w->net_status), "HOST FAILED - CHECK WI-FI");
                     audio_play(au, SND_BONK, 1.0f);
                 }
                 continue;
             } else if (pb == 102 && w->mode == MODE_NET_LOBBY && pt_in_rect(tp->x, tp->y, ui->btn_net_scan)) {
-                if (no_scan_start(&w->online, mu_net_now_ms())) {
+                if (mu_net_scan_start(&w->net, MU_NET_DEFAULT_DISC_PORT)) {
                     w->remote_count = 0;
                     snprintf(w->net_status, sizeof(w->net_status), "SCANNING...");
                     audio_play(au, SND_CLICK, 1.0f);
                 } else {
-                    snprintf(w->net_status, sizeof(w->net_status), "SCAN FAILED - CHECK NETWORK");
+                    snprintf(w->net_status, sizeof(w->net_status), "SCAN FAILED - CHECK WI-FI");
                     audio_play(au, SND_BONK, 1.0f);
                 }
                 continue;
             } else if (pb >= 110 && pb < 114 && w->mode == MODE_NET_LOBBY &&
                        net_scanning(w) && pt_in_rect(tp->x, tp->y, ui->host_rows[pb - 110])) {
                 uint32_t hr = (uint32_t)(pb - 110);
-                if (hr < no_room_count(&w->online)) {
-                    NoRoom room = no_room_at(&w->online, hr);
-                    if (no_join(&w->online, room.code, mu_net_now_ms())) {
-                        w->net.local_id = 0u;
+                if (hr < mu_net_host_count(&w->net)) {
+                    mu_net_host_info host = mu_net_host_at(&w->net, hr);
+                    if (mu_net_join(&w->net, host.ip, host.tcp_port, host.udp_port)) {
                         w->remote_count = 0;
                         snprintf(w->net_status, sizeof(w->net_status), "CONNECTING TO ROOM %05u...",
-                                 (unsigned)room.code);
+                                 (unsigned)host.room_code);
                     } else {
                         snprintf(w->net_status, sizeof(w->net_status), "CONNECT FAILED");
                     }
@@ -8343,7 +8260,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         push_sdf_box(&batch_world, ui->btn_net_dist,  UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
         push_sdf_box(&batch_world, ui->btn_net_time,  UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
         if (net_scanning(w)) {
-            uint32_t hc = no_room_count(&w->online);
+            uint32_t hc = mu_net_host_count(&w->net);
             if (hc > 4u) hc = 4u;
             for (uint32_t hr = 0; hr < hc; ++hr) {
                 Rect rr = ui->host_rows[hr];
@@ -8695,10 +8612,10 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             }
         }
     } else if (w->mode == MODE_NET_LOBBY) {
-        push_text(&batch_world, as, "ONLINE RACE", sw * 0.5f, sh * 0.17f, 34.0f * uis, 0, 1.0f, 0.97f, 0.92f, 1.0f, true);
+        push_text(&batch_world, as, "LAN RACE", sw * 0.5f, sh * 0.17f, 34.0f * uis, 0, 1.0f, 0.97f, 0.92f, 1.0f, true);
         push_text(&batch_world, as, w->net_status, sw * 0.5f, sh * 0.215f, 14.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.95f, false);
-        push_text(&batch_world, as, "HOST ONLINE", sw * 0.5f, ui->btn_net_host.y + 13.0f * uis, 18.0f * uis, 0, 0.95f, 0.94f, 0.98f, 0.95f, false);
-        push_text(&batch_world, as, "FIND ONLINE GAMES", sw * 0.5f, ui->btn_net_scan.y + 13.0f * uis, 18.0f * uis, 0, 0.95f, 0.94f, 0.98f, 0.95f, false);
+        push_text(&batch_world, as, "HOST GAME", sw * 0.5f, ui->btn_net_host.y + 13.0f * uis, 18.0f * uis, 0, 0.95f, 0.94f, 0.98f, 0.95f, false);
+        push_text(&batch_world, as, "FIND GAMES", sw * 0.5f, ui->btn_net_scan.y + 13.0f * uis, 18.0f * uis, 0, 0.95f, 0.94f, 0.98f, 0.95f, false);
         if (net_hosting(w)) {
             if (w->net_limit_dist_m > 0)
                 snprintf(buf, sizeof buf, "DISTANCE: %dm", (int)w->net_limit_dist_m);
@@ -8723,22 +8640,19 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         if (net_hosting(w)) {
             snprintf(buf, sizeof buf, "ROOM CODE: %05u", (unsigned)w->net.room_code);
             push_text(&batch_world, as, buf, sw * 0.5f, ui->host_rows[0].y - 8.0f * uis, 16.0f * uis, 0, 0.55f, 0.90f, 0.98f, 0.95f, false);
-            push_text(&batch_world, as, "FRIENDS TAP FIND ONLINE GAMES", sw * 0.5f, ui->host_rows[0].y + 20.0f * uis, 12.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.8f, false);
+            push_text(&batch_world, as, "FRIENDS TAP FIND GAMES", sw * 0.5f, ui->host_rows[0].y + 20.0f * uis, 12.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.8f, false);
         }
         if (net_scanning(w)) {
-            uint32_t hc = no_room_count(&w->online);
+            uint32_t hc = mu_net_host_count(&w->net);
             if (hc > 4u) hc = 4u;
             for (uint32_t hr = 0; hr < hc; ++hr) {
-                NoRoom info = no_room_at(&w->online, hr);
-                snprintf(buf, sizeof buf, "ROOM %05u    %uP", (unsigned)info.code, (unsigned)info.players);
+                mu_net_host_info info = mu_net_host_at(&w->net, hr);
+                snprintf(buf, sizeof buf, "ROOM %05u", (unsigned)info.room_code);
                 push_text(&batch_world, as, buf, sw * 0.5f, ui->host_rows[hr].y + 9.0f * uis, 15.0f * uis, 0, UI_DARK_RGB, 1.0f, false);
             }
             if (hc == 0u) {
-                push_text(&batch_world, as, "SEARCHING FOR OPEN GAMES...", sw * 0.5f, ui->host_rows[0].y + 9.0f * uis, 14.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.85f, false);
+                push_text(&batch_world, as, "SEARCHING FOR GAMES ON WI-FI...", sw * 0.5f, ui->host_rows[0].y + 9.0f * uis, 14.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.85f, false);
             }
-        }
-        if (net_online_on(w) && w->online.role == NO_ROLE_GUEST) {
-            push_text(&batch_world, as, "DIRECT P2P - NO RELAY SERVER", sw * 0.5f, ui->host_rows[0].y + 9.0f * uis, 13.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.85f, false);
         }
     }
 
@@ -8927,7 +8841,6 @@ void android_main(struct android_app *native) {
     static GpuRes res;
     memset(&world, 0, sizeof world);
     mu_net_init(&world.net);
-    no_init(&world.online);
     init_gpu_res(&app, &res);
     if (!res.ready) { app_quit(&app); return; }
 

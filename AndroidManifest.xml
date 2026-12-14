@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.mu.bounceup"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+    <!-- LAN multiplayer (same-Wi-Fi sockets via mu_net) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 0x400000 == Vulkan 1.0.0 -->
+    <uses-feature android:name="android.hardware.vulkan.version"
+        android:version="0x400000" android:required="true" />
+
+    <application
+        android:label="Bounce Up"
+        android:hasCode="false"
+        android:extractNativeLibs="false"
+        android:allowBackup="false">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorPortrait"
+            android:resizeableActivity="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:theme="@style/BounceTheme">
+            <meta-data android:name="android.app.lib_name" android:value="bounceup" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

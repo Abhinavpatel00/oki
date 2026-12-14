@@ -1,0 +1,14 @@
+# okienextver / Bounce Up | build: ABI=arm64-v8a ./build_apk.sh --release | net-e2e: see N test
+# Online = ICE(libjuice)+MQTT signaling. NO_DEBUG=1 -> stderr diags in net_online.c (unset on Android).
+@ src/main.c:android_main
+N main src/main.c game loop + online transport glue [GameWorld@1113-1145, net helpers@3782-3836, net_send_snapshot@3837-3867, net_relay@3869-3899, net_stop@3940, net_handle_packet@3954-4088, net_pump@4090, lobby input@6274, lobby render@8060, init no_init@8294]
+N online src/net_online.c ICE agents, MQTT signaling, reliability [cb_state@172-193, cb_recv@207-226, agent_start@283, publish_sdp@320, scan_room@333, host_on_join@382, guest_on_offer@413, no_init@465, no_host_start@485, no_scan_start@501, no_join@513, no_stop@533, no_pump@551, no_pop@666, rooms@681-697]
+N onlineh src/net_online.h public API [OnlineNet/NoPeer/NoEvent/NoRoom; NO_ROLE_*, NO_EV_*, no_*]
+N mqtt src/net_mqtt.c MQTT 3.1.1 QoS0 client [mqtt_start, mqtt_poll, mqtt_publish, mqtt_publish_retain, mqtt_subscribe, mqtt_stop]
+N mqtth src/net_mqtt.h Mqtt struct + decls
+N build build_apk.sh per-ABI build [app srcs@80-96, libjuice -DNO_SERVER loop@100-113]
+N test tools/net_online_test.c host|guest|scan smoke test [role dispatch@20-35, NO_EV_ROOMS print@55]
+@ third_party/libjuice/include/juice/juice.h:juice_create
+E main->online,main->onlineh,main->mqtth
+E online->mqtt,online->libjuice
+E test->online,test->mqtt

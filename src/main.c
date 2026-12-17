@@ -1175,6 +1175,7 @@ typedef struct GameWorld {
     uint8_t  net_end_reason;  /* 1 target, 2 opponent died, 3 opponent left,
                                  4 you died, 5 opponent reached target */
     uint32_t net_tick;
+    uint8_t  net_diff;            /* host difficulty for this race (layout/shared physics) */
     int32_t  net_target_m;        /* distance limit in alt-m; 0 = limitless */
     int32_t  net_limit_time_s;    /* time limit in seconds; 0 = limitless */
     int32_t  net_limit_dist_m;    /* host lobby setting for distance limit */
@@ -1367,11 +1368,20 @@ MU_INLINE uint8_t save_difficulty(const SaveData *sd) {
 MU_INLINE const char *diff_name(uint8_t d) {
     return (d == DIFF_CHILL) ? "CHILL" : (d == DIFF_HARD) ? "HARD" : "NORMAL";
 }
-MU_INLINE DiffParams diff_params(const GameWorld *w) {
-    uint8_t d = save_difficulty(&w->save);
+MU_INLINE DiffParams diff_params_for(uint8_t d) {
     if (d == DIFF_CHILL) return (DiffParams){ 0.88f, 1.12f, 0.76f, 0.65f, 1.00f, 1800.0f, 1 };
     if (d == DIFF_HARD)  return (DiffParams){ 1.08f, 0.90f, 1.24f, 1.45f, 1.25f,  600.0f, 0 };
     return (DiffParams){ 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1000.0f, 0 };
+}
+MU_INLINE DiffParams diff_params(const GameWorld *w) {
+    return diff_params_for(save_difficulty(&w->save));
+}
+/* Level layout must match on every phone: in a LAN race the host's
+   difficulty wins, so gap/width/moving-platform speed are shared. */
+MU_INLINE DiffParams level_diff_params(const GameWorld *w) {
+    uint8_t d = (w->net_active && w->net_diff <= DIFF_HARD) ? w->net_diff
+                                                            : save_difficulty(&w->save);
+    return diff_params_for(d);
 }
 MU_INLINE bool    save_btn_ctrl(const SaveData *sd)  { return (sd->flags & SAVE_FLAG_BTN_CTRL) != 0u; }
 MU_INLINE bool    save_jump_helper(const SaveData *sd) { return (sd->flags & SAVE_FLAG_JUMP_HELPER) != 0u; }
@@ -1905,7 +1915,7 @@ static void add_moving(GameWorld *w, float x, float y, float width) {
     float d2  = clampf((hgt - 25000.0f) / 125000.0f, 0.0f, 1.0f);
     float asc = (hgt > 25000.0f) ? fminf(24.0f, 1.0f + (hgt - 25000.0f) / 50000.0f) : 0.0f;
     float dir = (lv_f(w) < 0.5f) ? -1.0f : 1.0f;
-    float spd = (58.0f + 72.0f * lv_f(w)) * (1.0f + 0.25f * d1 + 1.8f * d2) * (1.0f + asc * 0.07f) * diff_params(w).speed_mul;
+    float spd = (58.0f + 72.0f * lv_f(w)) * (1.0f + 0.25f * d1 + 1.8f * d2) * (1.0f + asc * 0.07f) * level_diff_params(w).speed_mul;
     uint32_t i = plat_push(cols_moving(&w->moving), x, y, width);
     if (i != UINT32_MAX) {
         w->moving.dir[i]   = dir;
@@ -2140,7 +2150,7 @@ static void spawn_next_platform(GameWorld *w) {
     w->plat_index++;
 
     /* Stretched progression curve: 0..1500m onboarding/mastery, 1500m+ deep climb. */
-    DiffParams dp = diff_params(w);
+    DiffParams dp = level_diff_params(w);
     float diff   = clampf(height / 18000.0f, 0.0f, 1.0f);
     float diff2  = clampf((height - 18000.0f) / 140000.0f, 0.0f, 1.0f);
     int   season = season_at(height);
@@ -4013,9 +4023,32 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
 
     (void)cosmetic_check_unlocks(w, native);
 
-    while (w->next_plat_y > w->camera_y - 240.0f) spawn_next_platform(w);
-
+    /* LAN persistent world: the same procedural chain must exist on every
+       phone for the whole pack, not only around the local camera. Generate
+       up to the highest racer and retain platforms until the lowest racer
+       passes them. Both edges are bounded to 3/4 of a screen beyond the
+       local view so the fixed SoA tables cannot overflow when the pack
+       spreads out (off-screen ghosts are hidden by the HUD arrow anyway). */
+    float gen_y  = w->camera_y - 240.0f;
     float cull_y = w->camera_y + w->logical_h + 110.0f;
+    if (w->net_active) {
+        float min_y = w->by, max_y = w->by;
+        uint32_t ri;
+        for (ri = 0; ri < w->remote_count; ++ri) {
+            const RemotePlayer *r = &w->remotes[ri];
+            if (!r->has_pos || !r->alive)
+                continue;
+            if (r->by < min_y) min_y = r->by;
+            if (r->by > max_y) max_y = r->by;
+        }
+        if (min_y - 120.0f < gen_y) gen_y = min_y - 120.0f;
+        if (max_y + 120.0f > cull_y) cull_y = max_y + 120.0f;
+        float gen_floor  = w->camera_y - 240.0f - w->logical_h * 0.75f;
+        float cull_ceil  = w->camera_y + w->logical_h + 110.0f + w->logical_h * 0.75f;
+        if (gen_y < gen_floor) gen_y = gen_floor;
+        if (cull_y > cull_ceil) cull_y = cull_ceil;
+    }
+    while (w->next_plat_y > gen_y) spawn_next_platform(w);
     for (int32_t i = (int32_t)w->monsters.count - 1; i >= 0; i--) {
         if (w->monsters.y[i] > cull_y) {
             uint32_t last = --w->monsters.count;
@@ -4336,7 +4369,8 @@ static void net_finish_run(GameWorld *w, AudioSys *au, struct android_app *nativ
     }
 }
 
-static void net_start_local_race(GameWorld *w, uint64_t seed, int32_t target_m, int32_t time_limit_s)
+static void net_start_local_race(GameWorld *w, uint64_t seed, int32_t target_m, int32_t time_limit_s,
+                                 uint8_t diff)
 {
     uint32_t i;
     for (i = 0; i < w->remote_count; ++i) {
@@ -4346,11 +4380,14 @@ static void net_start_local_race(GameWorld *w, uint64_t seed, int32_t target_m, 
         w->remotes[i].height_m = 0.0f;
         w->remotes[i].last_tick = 0;
     }
+    /* Pin the shared level config before the reset pre-generates the start
+       of the world, so every phone builds the very same platform chain. */
+    w->net_diff = diff;
+    w->net_active = 1u;
     world_reset_seeded(w, true, seed);
     w->net_target_m = target_m;
     w->net_limit_time_s = time_limit_s;
     w->net_race_t = 0.0f;
-    w->net_active = 1u;
     w->net_result = 0u;
     w->net_end_reason = 0u;
     w->net_winner_id = 0xFFu;
@@ -4433,11 +4470,13 @@ static void net_handle_packet(GameWorld *w, AudioSys *au, struct android_app *na
                 int32_t target = (int32_t)mu_net__get_u32_le(pkt.payload + 8);
                 int32_t time_limit_s = pkt.len >= 20u
                     ? (int32_t)mu_net__get_u32_le(pkt.payload + 16) : 0;
+                uint8_t diff = (pkt.len >= 21u && pkt.payload[20] <= DIFF_HARD)
+                    ? pkt.payload[20] : DIFF_NORMAL;
                 if (pkt.len >= 16u) {
                     int32_t base = (int32_t)mu_net__get_u32_le(pkt.payload + 12);
                     if (base >= 0 && base < SEASON_COUNT) g_season_base_override = base;
                 }
-                net_start_local_race(w, seed, target, time_limit_s);
+                net_start_local_race(w, seed, target, time_limit_s, diff);
             }
             break;
         }
@@ -6715,7 +6754,8 @@ static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLa
                        pt_in_rect(tp->x, tp->y, ui->btn_net_start)) {
                 if (w->remote_count >= 1u) {
                     uint64_t seed = (mu_time_now() ^ ((uint64_t)w->net.room_code << 32)) | 1ULL;
-                    uint8_t pl[20];
+                    uint8_t pl[21];
+                    uint8_t diff = save_difficulty(&w->save);
                     /* Biome is part of the level identity: pin it for the race. */
                     g_season_base_override = g_start_season;
                     mu_net__put_u32_le(pl + 0, (uint32_t)(seed & 0xFFFFFFFFULL));
@@ -6723,8 +6763,9 @@ static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLa
                     mu_net__put_u32_le(pl + 8, (uint32_t)w->net_limit_dist_m);
                     mu_net__put_u32_le(pl + 12, (uint32_t)g_start_season);
                     mu_net__put_u32_le(pl + 16, (uint32_t)w->net_limit_time_s);
+                    pl[20] = diff;
                     net_send_tcp_all(w, NET_PKT_START, pl, sizeof(pl));
-                    net_start_local_race(w, seed, w->net_limit_dist_m, w->net_limit_time_s);
+                    net_start_local_race(w, seed, w->net_limit_dist_m, w->net_limit_time_s, diff);
                     audio_play(au, SND_CLICK, 1.0f);
                 } else {
                     audio_play(au, SND_BONK, 1.0f);

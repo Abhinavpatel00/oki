@@ -1090,11 +1090,11 @@ typedef struct GameWorld {
     int32_t  run_gems, run_chilis, run_rescues, run_birds;
     char     unlock_note[40];
 
-    /* Sky Chaser enemy (spawns occasionally above 5,000m) */
+    /* Sky Chaser enemy */
     bool     chaser_active;
     bool     killed_by_chaser;
     float    chaser_x, chaser_y;
-    float    chaser_t, chaser_wait;
+    float    chaser_t, chaser_wait, chaser_warn_t;
 
     /* Focus/brain puzzle sequence state */
     uint16_t puzzle_group_seq;
@@ -1369,9 +1369,9 @@ MU_INLINE const char *diff_name(uint8_t d) {
     return (d == DIFF_CHILL) ? "CHILL" : (d == DIFF_HARD) ? "HARD" : "NORMAL";
 }
 MU_INLINE DiffParams diff_params_for(uint8_t d) {
-    if (d == DIFF_CHILL) return (DiffParams){ 0.88f, 1.12f, 0.76f, 0.65f, 1.00f, 1800.0f, 1 };
-    if (d == DIFF_HARD)  return (DiffParams){ 1.08f, 0.90f, 1.24f, 1.45f, 1.25f,  600.0f, 0 };
-    return (DiffParams){ 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1000.0f, 0 };
+    if (d == DIFF_CHILL) return (DiffParams){ 0.88f, 1.12f, 0.76f, 0.65f, 1.00f, 2200.0f, 1 };
+    if (d == DIFF_HARD)  return (DiffParams){ 1.08f, 0.90f, 1.24f, 1.45f, 1.25f,  800.0f, 0 };
+    return (DiffParams){ 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1400.0f, 0 };
 }
 MU_INLINE DiffParams diff_params(const GameWorld *w) {
     return diff_params_for(save_difficulty(&w->save));
@@ -2487,7 +2487,7 @@ static void world_reset_seeded(GameWorld *w, bool start_playing, uint64_t seed) 
     w->run_gems = 0; w->run_chilis = 0; w->run_rescues = 0; w->run_birds = 0; w->unlock_note[0] = '\0';
     w->chaser_active = false; w->killed_by_chaser = false;
     w->chaser_x = LOGICAL_W * 0.5f; w->chaser_y = 0.0f;
-    w->chaser_t = 0.0f; w->chaser_wait = 3.0f;
+    w->chaser_t = 0.0f; w->chaser_wait = 3.0f; w->chaser_warn_t = 0.0f;
     w->touch_hint_a = 1.0f; w->steer_id = -1; w->has_touch = false;
     w->btn_l_down = false; w->btn_r_down = false;
     w->btn_l_tap = false;  w->btn_r_tap = false;
@@ -3674,23 +3674,45 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
         }
     }
 
-    /* Sky Chaser enemy (altitude threshold scales with Difficulty). */
+    /* Sky Chaser enemy (altitude threshold & speed scale with Difficulty). */
     {
+        static const float CHASER_DUR = 9.0f;
         float cur_alt_m = w->max_height / 10.0f;
+        uint8_t diff = save_difficulty(&w->save);
+        float max_vx = (diff == DIFF_CHILL) ? 75.0f : (diff == DIFF_HARD) ? 110.0f : 90.0f;
+        float climb_vy = (diff == DIFF_CHILL) ? 115.0f : (diff == DIFF_HARD) ? 155.0f : 135.0f;
+
         if (!w->chaser_active) {
-            if (cur_alt_m >= diff_params(w).chaser_m) {
+            if (w->chaser_warn_t > 0.0f) {
+                w->chaser_warn_t -= dt;
+                float dx = w->bx - w->chaser_x;
+                if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) {
+                    dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+                }
+                w->chaser_x += clampf(dx * 1.5f, -max_vx, max_vx) * dt;
+                if (wrap_on) {
+                    if (w->chaser_x < 0.0f) w->chaser_x += LOGICAL_W;
+                    if (w->chaser_x >= LOGICAL_W) w->chaser_x -= LOGICAL_W;
+                } else {
+                    w->chaser_x = clampf(w->chaser_x, 22.0f, LOGICAL_W - 22.0f);
+                }
+                if (w->chaser_warn_t <= 0.0f) {
+                    w->chaser_warn_t = 0.0f;
+                    w->chaser_active = true;
+                    w->chaser_t      = CHASER_DUR;
+                    w->chaser_y      = w->camera_y + w->logical_h + 24.0f;
+                }
+            } else if (cur_alt_m >= diff_params(w).chaser_m) {
                 w->chaser_wait -= dt;
                 if (w->chaser_wait <= 0.0f) {
-                    w->chaser_active = true;
-                    w->chaser_t      = 12.5f;
+                    w->chaser_warn_t = 1.6f;
                     w->chaser_x      = clampf(w->bx + (rng_f(w) < 0.5f ? -64.0f : 64.0f), 36.0f, LOGICAL_W - 36.0f);
-                    w->chaser_y      = w->camera_y + w->logical_h + 20.0f;
                     if (w->banner_t < 0.25f) {
                         w->banner_t    = 2.2f;
                         w->banner_kind = 1;
                         snprintf(w->banner_text, sizeof w->banner_text, "SKY CHASER!");
                     }
-                    audio_play(au, SND_LIFE_LOST, 0.9f);
+                    audio_play(au, SND_LIFE_LOST, 0.6f);
                 }
             }
         } else {
@@ -3699,7 +3721,7 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
             if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) {
                 dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
             }
-            float vx_ch = clampf(dx * 2.2f, -155.0f, 155.0f);
+            float vx_ch = clampf(dx * 1.4f, -max_vx, max_vx);
             w->chaser_x += vx_ch * dt;
             if (wrap_on) {
                 if (w->chaser_x < 0.0f) w->chaser_x += LOGICAL_W;
@@ -3708,41 +3730,64 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
                 w->chaser_x = clampf(w->chaser_x, 22.0f, LOGICAL_W - 22.0f);
             }
             float dy = w->by - w->chaser_y;
-            float speed_y = (dy < -180.0f) ? 225.0f : 190.0f;
             if (dy < 0.0f) {
-                w->chaser_y -= speed_y * dt;
+                w->chaser_y -= climb_vy * dt;
             } else {
-                w->chaser_y += fminf(dy, 165.0f * dt);
+                /* Don't dive down after a player who dodged past it; drift slowly up. */
+                w->chaser_y -= climb_vy * 0.25f * dt;
             }
             float hit_dx = w->chaser_x - w->bx;
             if (wrap_on && fabsf(hit_dx) > LOGICAL_W * 0.5f) {
                 hit_dx = (hit_dx > 0.0f) ? (hit_dx - LOGICAL_W) : (hit_dx + LOGICAL_W);
             }
             float hit_dy = w->chaser_y - w->by;
-            float hit_r = eff_r + 18.0f;
+            float hit_r = eff_r + 16.0f;
             if (hit_dx * hit_dx + hit_dy * hit_dy < hit_r * hit_r) {
-                w->chaser_active = false;
-                w->chaser_wait   = 26.0f + rng_f(w) * 14.0f;
-                if (w->shield_t > 0.0f || w->angry_t > 0.0f || w->giant_t > 0.0f) {
-                    w->bonus_score += 250;
+                bool armored = (w->shield_t > 0.0f || w->angry_t > 0.0f || w->giant_t > 0.0f);
+                bool stomp   = (w->vy > -60.0f && w->by < w->chaser_y + 6.0f);
+                if (armored || stomp) {
+                    w->chaser_active = false;
+                    w->chaser_wait   = 26.0f + rng_f(w) * 14.0f;
+                    w->bonus_score  += 250;
+                    if (stomp && !armored) {
+                        w->vy = BOUNCE_VY * 1.2f;
+                        w->jump_help_charges = 1u;
+                        w->squash_x = 1.40f; w->squash_y = 0.60f;
+                    }
                     spawn_burst(KIN_COLS(&w->shards, CAP_SHARDS), w, w->chaser_x, w->chaser_y, 0.95f, 0.45f, 0.85f, 12, 280.0f, true, false);
                     spawn_ring(w, w->chaser_x, w->chaser_y, 24.0f, 0.36f, 1.0f, 0.72f, 0.40f, 0.95f);
-                    spawn_float(w, w->chaser_x, w->chaser_y - 16.0f, "CHASER SMASHED +250!", 1.0f, 0.88f, 0.42f, 1.18f);
+                    spawn_float(w, w->chaser_x, w->chaser_y - 16.0f,
+                                (stomp && !armored) ? "CHASER STOMPED +250!" : "CHASER SMASHED +250!",
+                                1.0f, 0.88f, 0.42f, 1.18f);
+                    add_shake(w, 5.0f);
                     audio_play(au, SND_BOUNCE, 1.3f);
                 } else if (w->life_invuln_t <= 0.0f) {
+                    w->chaser_active = false;
+                    w->chaser_wait   = 26.0f + rng_f(w) * 14.0f;
                     bool god = false;
 #ifdef MUGFX_DIAGNOSTICS
                     god = w->dbg_god;
 #endif
-                    if (!god) {
-                        w->lives = 1;
-                        w->killed_by_chaser = true;
-                    }
                     spawn_burst(KIN_COLS(&w->shards, CAP_SHARDS), w, w->bx, w->by, 1.0f, 0.35f, 0.55f, 14, 300.0f, true, false);
                     spawn_ring(w, w->bx, w->by, 28.0f, 0.38f, 1.0f, 0.32f, 0.45f, 0.95f);
-                    spawn_float(w, w->bx, w->by - 28.0f, "CAUGHT BY CHASER!", 1.0f, 0.38f, 0.48f, 1.24f);
-                    w->by = w->camera_y + w->logical_h + 60.0f;
-                    w->vy = 520.0f;
+                    if (w->lives > 1 || god) {
+                        if (!god) { w->lives--; w->life_cd = 0; w->life_pop_t = 1.0f; }
+                        w->life_invuln_t = 1.8f;
+                        w->combo = 0;
+                        w->vy = SPRING_VY * 0.85f;
+                        w->jump_help_charges = 1u;
+                        w->squash_x = 1.42f; w->squash_y = 0.58f;
+                        add_shake(w, 8.0f);
+                        spawn_float(w, w->bx, w->by - 28.0f,
+                                    god ? "GOD SAVE" : ((w->lives == 1) ? "LAST LIFE!" : "OUCH! -1 LIFE"),
+                                    1.0f, 0.38f, 0.48f, 1.24f);
+                        audio_play(au, SND_LIFE_LOST, 1.0f);
+                    } else {
+                        w->killed_by_chaser = true;
+                        spawn_float(w, w->bx, w->by - 28.0f, "CAUGHT BY CHASER!", 1.0f, 0.38f, 0.48f, 1.24f);
+                        w->by = w->camera_y + w->logical_h + 60.0f;
+                        w->vy = 520.0f;
+                    }
                 }
             } else if (w->chaser_t <= 0.0f || w->chaser_y > w->camera_y + w->logical_h + 120.0f) {
                 w->chaser_active = false;
@@ -8096,13 +8141,14 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                 float bar_y = ui->safe_top + (52.0f + 32.0f * (float)bar_slot++) * uis;
                 float pulse = 0.75f + 0.25f * sinf(w->time * 12.0f);
                 push_sdf_box(&batch_world, (Rect){ bar_x, bar_y, 120.0f * uis, 26.0f * uis }, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, 0.78f * pulse, 0.16f, 0.34f, 0.95f, 1.0f, 0.75f, 0.45f);
-                float cf = clampf(w->chaser_t / 12.5f, 0.0f, 1.0f);
+                float cf = clampf(w->chaser_t / 9.0f, 0.0f, 1.0f);
                 push_sdf_box(&batch_world, (Rect){ bar_x + 4.0f * uis, bar_y + 20.0f * uis, 112.0f * uis * cf, 3.0f * uis }, 1.5f * uis, 0, 1.0f, 0.82f, 0.40f, 0.96f, 0, 0, 0);
             }
         }
-        if (w->chaser_active && w->chaser_y > w->camera_y + w->logical_h - 32.0f) {
+        if (w->chaser_warn_t > 0.0f || (w->chaser_active && w->chaser_y > w->camera_y + w->logical_h - 32.0f)) {
             float wx = clampf(w->chaser_x * w->scale, 64.0f * uis, sw - 64.0f * uis);
-            push_sdf_box(&batch_world, (Rect){ wx - 56.0f * uis, sh - 34.0f * uis, 112.0f * uis, 22.0f * uis }, 11.0f * uis, 1.5f * uis, 0.85f, 0.16f, 0.34f, 0.92f, 1.0f, 0.78f, 0.38f);
+            float pulse = (w->chaser_warn_t > 0.0f) ? (0.72f + 0.28f * sinf(w->time * 18.0f)) : 1.0f;
+            push_sdf_box(&batch_world, (Rect){ wx - 62.0f * uis, sh - 34.0f * uis, 124.0f * uis, 22.0f * uis }, 11.0f * uis, 1.5f * uis, 0.85f * pulse, 0.16f, 0.34f, 0.92f, 1.0f, 0.78f, 0.38f);
         }
 
         if (w->banner_t > 0.01f) {
@@ -8409,9 +8455,10 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                 push_text(&batch_world, as, "CHASER!", sw - 74.0f * uis, ty, 12.5f * uis, 0, 1.0f, 0.95f, 0.88f, 0.98f, false);
             }
         }
-        if (w->chaser_active && w->chaser_y > w->camera_y + w->logical_h - 32.0f) {
+        if (w->chaser_warn_t > 0.0f || (w->chaser_active && w->chaser_y > w->camera_y + w->logical_h - 32.0f)) {
             float wx = clampf(w->chaser_x * w->scale, 64.0f * uis, sw - 64.0f * uis);
-            push_text(&batch_world, as, "CHASER BELOW!", wx, sh - 29.0f * uis, 11.0f * uis, 0, 1.0f, 0.95f, 0.88f, 0.98f, false);
+            const char *wtxt = (w->chaser_warn_t > 0.0f) ? "CHASER INCOMING!" : "CHASER BELOW!";
+            push_text(&batch_world, as, wtxt, wx, sh - 29.0f * uis, 11.0f * uis, 0, 1.0f, 0.95f, 0.88f, 0.98f, false);
         }
         if (w->banner_t > 0.01f) {
             float bf    = clampf(w->banner_t * 2.4f, 0.0f, 1.0f);
